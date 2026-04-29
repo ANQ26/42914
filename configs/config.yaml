@@ -1,0 +1,62 @@
+app:
+  name: "EmotionalCompanionAI"
+  version: "1.0.0"
+  debug: false
+  port: 8000
+
+model:
+  base_model_path: "models/base_model"
+  quantized_model_path: "models/quantized_model"
+  distillation_teacher_model: "models/teacher_model"
+  max_length: 512
+  device: "cuda"  # 可选: "cuda", "cpu", "mps"
+  quantization_bits: 4  # 4, 8, 16 位量化
+
+semantic_understanding:
+  emotion_categories:
+    - "joy"
+    - "sadness"
+    - "anger"
+    - "fear"
+    - "surprise"
+    - "disgust"
+    - "neutral"
+  psychological_needs:
+    - "validation"
+    - "support"
+    - "understanding"
+    - "guidance"
+    - "comfort"
+    - "encouragement"
+  inner_states:
+    - "anxious"
+    - "depressed"
+    - "calm"
+    - "confused"
+    - "hopeful"
+    - "frustrated"
+
+recommendation:
+  content_types:
+    - "psychological_guidance"
+    - "healing_reading"
+    - "relaxation_audio"
+    - "emotion_adjustment"
+  latent_factors: 50
+  top_k: 5
+  personalization_weight: 0.7
+  diversity_weight: 0.3
+
+privacy:
+  encryption_enabled: true
+  encryption_algorithm: "AES-256-GCM"
+  data_retention_days: 30
+  anonymization_enabled: true
+  local_storage_only: true
+
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  file_path: "logs/app.log"
+  max_file_size: 10485760  # 10MB
+  backup_count: 5

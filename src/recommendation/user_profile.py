@@ -1,175 +1,188 @@
 import json
 import os
-from datetime import datetime
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
 
 from src.utils.config_loader import get_config
+from src.utils.database import DatabaseManager
 from src.utils.logger import get_logger
+from src.utils.thread_safe import (
+    CircuitBreaker,
+    GracefulDegradation,
+    SessionLockManager,
+    with_exception_handler,
+)
 
 
-class UserProfile(BaseModel):
+@dataclass
+class UserProfile:
     user_id: str
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: datetime = Field(default_factory=datetime.now)
-    
-    emotion_history: List[Dict[str, Any]] = Field(default_factory=list)
-    need_history: List[Dict[str, Any]] = Field(default_factory=list)
-    state_history: List[Dict[str, Any]] = Field(default_factory=list)
-    
-    content_interactions: List[Dict[str, Any]] = Field(default_factory=list)
-    
-    preference_embedding: Optional[List[float]] = None
-    emotion_preference: Dict[str, float] = Field(default_factory=dict)
-    need_preference: Dict[str, float] = Field(default_factory=dict)
-    content_type_preference: Dict[str, float] = Field(default_factory=dict)
-    
-    latent_factors: Optional[List[float]] = None
-    
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
     total_interactions: int = 0
-    average_session_duration: float = 0.0
+    emotion_preference: Dict[str, Any] = field(default_factory=dict)
+    need_preference: Dict[str, Any] = field(default_factory=dict)
+    content_type_preference: Dict[str, Any] = field(default_factory=dict)
+    latent_factors: Optional[List[float]] = None
+    long_term_memory: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=dict)
     
-    class Config:
-        arbitrary_types_allowed = True
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'UserProfile':
+        return cls(
+            user_id=data.get('user_id', ''),
+            created_at=datetime.fromisoformat(data['created_at']) if data.get('created_at') else None,
+            updated_at=datetime.fromisoformat(data['updated_at']) if data.get('updated_at') else None,
+            total_interactions=data.get('total_interactions', 0),
+            emotion_preference=data.get('emotion_preference', {}),
+            need_preference=data.get('need_preference', {}),
+            content_type_preference=data.get('content_type_preference', {}),
+            latent_factors=data.get('latent_factors'),
+            long_term_memory=data.get('long_term_memory', {}),
+            metadata=data.get('metadata', {})
+        )
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'user_id': self.user_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'total_interactions': self.total_interactions,
+            'emotion_preference': self.emotion_preference,
+            'need_preference': self.need_preference,
+            'content_type_preference': self.content_type_preference,
+            'latent_factors': self.latent_factors,
+            'long_term_memory': self.long_term_memory,
+            'metadata': self.metadata
+        }
 
 
 class UserProfileManager:
-    def __init__(self, profiles_path: Optional[str] = None, latent_factors: int = 50):
+    def __init__(
+        self,
+        profiles_path: Optional[str] = None,
+        latent_factors: int = 50,
+        db_manager: Optional[DatabaseManager] = None
+    ):
         self.config = get_config()
         self.logger = get_logger(__name__)
         
-        self.profiles_path = profiles_path or "data/user_profiles.json"
         self.latent_factors = latent_factors or self.config.recommendation.latent_factors
         
-        self.profiles: Dict[str, UserProfile] = {}
+        self.db = db_manager or DatabaseManager()
+        self.lock_manager = SessionLockManager()
+        self.degradation = GracefulDegradation()
+        
+        self._memory_cache: Dict[str, Dict[str, Any]] = {}
+        self._cache_lock = threading.Lock()
+        self._cache_ttl = 300
+        
         self._initialized = False
-        
-        self.load_profiles()
+        self._initialize()
     
-    def load_profiles(self) -> bool:
-        try:
-            if os.path.exists(self.profiles_path):
-                self.logger.info(f"Loading user profiles from {self.profiles_path}")
-                with open(self.profiles_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                
-                for profile_data in data.get("profiles", []):
-                    profile = UserProfile(**profile_data)
-                    self.profiles[profile.user_id] = profile
-                
-                self._initialized = True
-                self.logger.info(f"Loaded {len(self.profiles)} user profiles")
-            else:
-                self.logger.warning(f"User profiles file not found at {self.profiles_path}, initializing empty")
-                self._initialized = True
-            
-            return True
-            
-        except Exception as e:
-            self.logger.error(f"Failed to load user profiles: {e}")
-            self._initialized = True
-            return False
+    def _initialize(self):
+        self._initialized = True
+        self.logger.info("Database-backed UserProfileManager initialized")
     
-    def save_profiles(self) -> bool:
-        try:
-            os.makedirs(os.path.dirname(self.profiles_path), exist_ok=True)
-            
-            data = {
-                "last_updated": datetime.now().isoformat(),
-                "profiles": [p.dict() for p in self.profiles.values()]
+    def _get_cached_profile(self, user_id: str) -> Optional[Dict]:
+        with self._cache_lock:
+            if user_id in self._memory_cache:
+                cached = self._memory_cache[user_id]
+                now = datetime.now().timestamp()
+                if now - cached.get("cached_at", 0) < self._cache_ttl:
+                    return cached.get("data")
+                else:
+                    del self._memory_cache[user_id]
+        return None
+    
+    def _cache_profile(self, user_id: str, data: Dict):
+        with self._cache_lock:
+            self._memory_cache[user_id] = {
+                "data": data,
+                "cached_at": datetime.now().timestamp()
             }
+    
+    def _invalidate_cache(self, user_id: str):
+        with self._cache_lock:
+            if user_id in self._memory_cache:
+                del self._memory_cache[user_id]
+    
+    @with_exception_handler(default_return=None)
+    def get_or_create_profile(self, user_id: str) -> Dict[str, Any]:
+        with self.lock_manager.user_lock(user_id):
+            cached = self._get_cached_profile(user_id)
+            if cached:
+                return cached
             
-            with open(self.profiles_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-            
-            self.logger.info(f"User profiles saved to {self.profiles_path}")
-            return True
-            
-        except Exception as e:
-            self.logger.error(f"Failed to save user profiles: {e}")
-            return False
+            try:
+                self.db.get_or_create_user(user_id)
+                
+                latent_data = self.db.load_latent_factors("user", user_id)
+                if latent_data is None:
+                    factors = np.random.randn(self.latent_factors).tolist()
+                    self.db.save_latent_factors("user", user_id, factors)
+                else:
+                    factors = latent_data["factors"]
+                
+                profile_summary = self.db.get_user_profile_summary(user_id)
+                
+                result = {
+                    "user_id": user_id,
+                    "latent_factors": factors,
+                    **profile_summary
+                }
+                
+                self._cache_profile(user_id, result)
+                return result
+                
+            except Exception as e:
+                self.logger.error(f"Failed to get or create profile: {e}")
+                raise
     
-    def get_or_create_profile(self, user_id: str) -> UserProfile:
-        if user_id in self.profiles:
-            return self.profiles[user_id]
-        
-        profile = UserProfile(
-            user_id=user_id,
-            latent_factors=np.random.randn(self.latent_factors).tolist()
-        )
-        
-        self.profiles[user_id] = profile
-        self.save_profiles()
-        
-        self.logger.info(f"Created new user profile for user_id: {user_id}")
-        return profile
+    @with_exception_handler(default_return=None)
+    def update_emotion_history(self, user_id: str, emotion_data: Dict[str, Any], session_id: Optional[str] = None):
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self.db.record_emotion(user_id, session_id or "", emotion_data)
+                self.db.update_user_activity(user_id)
+                self._invalidate_cache(user_id)
+                
+                self.logger.debug(f"Updated emotion history for user {user_id}: {emotion_data.get('emotion', 'unknown')}")
+                
+            except Exception as e:
+                self.logger.error(f"Failed to update emotion history: {e}")
+                raise
     
-    def update_emotion_history(self, user_id: str, emotion_data: Dict[str, Any]):
-        profile = self.get_or_create_profile(user_id)
-        
-        history_entry = {
-            "timestamp": datetime.now().isoformat(),
-            **emotion_data
-        }
-        
-        profile.emotion_history.append(history_entry)
-        
-        emotion = emotion_data.get("emotion", "neutral")
-        confidence = emotion_data.get("confidence", 0.5)
-        
-        if emotion not in profile.emotion_preference:
-            profile.emotion_preference[emotion] = 0.0
-        
-        profile.emotion_preference[emotion] = (
-            profile.emotion_preference[emotion] * 0.8 + confidence * 0.2
-        )
-        
-        profile.updated_at = datetime.now()
-        self.save_profiles()
-        
-        self.logger.debug(f"Updated emotion history for user {user_id}: {emotion}")
+    @with_exception_handler(default_return=None)
+    def update_need_history(self, user_id: str, need_data: Dict[str, Any], session_id: Optional[str] = None):
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self.db.record_need(user_id, session_id or "", need_data)
+                self.db.update_user_activity(user_id)
+                self._invalidate_cache(user_id)
+                
+                self.logger.debug(f"Updated need history for user {user_id}: {need_data.get('dominant_need', 'unknown')}")
+                
+            except Exception as e:
+                self.logger.error(f"Failed to update need history: {e}")
+                raise
     
-    def update_need_history(self, user_id: str, need_data: Dict[str, Any]):
-        profile = self.get_or_create_profile(user_id)
-        
-        history_entry = {
-            "timestamp": datetime.now().isoformat(),
-            **need_data
-        }
-        
-        profile.need_history.append(history_entry)
-        
-        need = need_data.get("dominant_need", "understanding")
-        confidence = need_data.get("confidence", 0.5)
-        
-        if need not in profile.need_preference:
-            profile.need_preference[need] = 0.0
-        
-        profile.need_preference[need] = (
-            profile.need_preference[need] * 0.8 + confidence * 0.2
-        )
-        
-        profile.updated_at = datetime.now()
-        self.save_profiles()
-        
-        self.logger.debug(f"Updated need history for user {user_id}: {need}")
+    @with_exception_handler(default_return=None)
+    def update_state_history(self, user_id: str, state_data: Dict[str, Any], session_id: Optional[str] = None):
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self.db.update_user_activity(user_id)
+                self.logger.debug(f"Updated state history for user {user_id}")
+                
+            except Exception as e:
+                self.logger.error(f"Failed to update state history: {e}")
+                raise
     
-    def update_state_history(self, user_id: str, state_data: Dict[str, Any]):
-        profile = self.get_or_create_profile(user_id)
-        
-        history_entry = {
-            "timestamp": datetime.now().isoformat(),
-            **state_data
-        }
-        
-        profile.state_history.append(history_entry)
-        profile.updated_at = datetime.now()
-        self.save_profiles()
-        
-        self.logger.debug(f"Updated state history for user {user_id}")
-    
+    @with_exception_handler(default_return=None)
     def record_content_interaction(
         self,
         user_id: str,
@@ -177,114 +190,381 @@ class UserProfileManager:
         content_type: str,
         interaction_type: str,
         duration_seconds: Optional[int] = None,
-        rating: Optional[float] = None
+        rating: Optional[float] = None,
+        session_id: Optional[str] = None
     ):
-        profile = self.get_or_create_profile(user_id)
-        
-        interaction = {
-            "timestamp": datetime.now().isoformat(),
-            "content_id": content_id,
-            "content_type": content_type,
-            "interaction_type": interaction_type,
-            "duration_seconds": duration_seconds,
-            "rating": rating
-        }
-        
-        profile.content_interactions.append(interaction)
-        profile.total_interactions += 1
-        
-        if content_type not in profile.content_type_preference:
-            profile.content_type_preference[content_type] = 0.0
-        
-        weight = 1.0
-        if interaction_type == "view":
-            weight = 0.5
-        elif interaction_type == "like":
-            weight = 1.0
-        elif interaction_type == "complete":
-            weight = 1.5
-        elif rating and rating >= 4.0:
-            weight = 2.0
-        
-        profile.content_type_preference[content_type] = (
-            profile.content_type_preference[content_type] * 0.9 + weight * 0.1
-        )
-        
-        profile.updated_at = datetime.now()
-        self.save_profiles()
-        
-        self.logger.debug(f"Recorded {interaction_type} interaction for user {user_id} with content {content_id}")
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self.db.record_content_interaction(
+                    user_id=user_id,
+                    content_id=content_id,
+                    content_type=content_type,
+                    interaction_type=interaction_type,
+                    session_id=session_id,
+                    duration_seconds=duration_seconds,
+                    rating=rating
+                )
+                
+                self.db.update_user_activity(user_id)
+                self._invalidate_cache(user_id)
+                
+                self.logger.debug(
+                    f"Recorded {interaction_type} interaction for user {user_id} with content {content_id}"
+                )
+                
+            except Exception as e:
+                self.logger.error(f"Failed to record content interaction: {e}")
+                raise
     
+    @with_exception_handler(default_return=None)
     def update_latent_factors(self, user_id: str, new_factors: List[float]):
-        profile = self.get_or_create_profile(user_id)
-        profile.latent_factors = new_factors
-        profile.updated_at = datetime.now()
-        self.save_profiles()
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self.db.save_latent_factors("user", user_id, new_factors)
+                self._invalidate_cache(user_id)
+                
+            except Exception as e:
+                self.logger.error(f"Failed to update latent factors: {e}")
+                raise
     
+    @with_exception_handler(default_return={})
     def get_preference_summary(self, user_id: str) -> Dict[str, Any]:
-        profile = self.get_or_create_profile(user_id)
-        
-        recent_emotions = profile.emotion_history[-10:] if len(profile.emotion_history) > 0 else []
-        recent_needs = profile.need_history[-10:] if len(profile.need_history) > 0 else []
-        
-        dominant_emotion = max(
-            profile.emotion_preference.items(),
-            key=lambda x: x[1],
-            default=("neutral", 0.5)
-        )
-        
-        dominant_need = max(
-            profile.need_preference.items(),
-            key=lambda x: x[1],
-            default=("understanding", 0.5)
-        )
-        
-        preferred_content_type = max(
-            profile.content_type_preference.items(),
-            key=lambda x: x[1],
-            default=("psychological_guidance", 0.5)
-        )
-        
+        try:
+            profile = self.get_or_create_profile(user_id)
+            if not profile:
+                return self._get_default_preference_summary(user_id)
+            
+            emotion_prefs = self.db.get_user_preferences(user_id, "emotion")
+            need_prefs = self.db.get_user_preferences(user_id, "need")
+            content_prefs = self.db.get_user_preferences(user_id, "content_type")
+            
+            recent_emotions = self.db.get_emotion_history(user_id, days=7, limit=20)
+            
+            dominant_emotion = max(emotion_prefs, key=emotion_prefs.get) if emotion_prefs else "neutral"
+            dominant_need = max(need_prefs, key=need_prefs.get) if need_prefs else "understanding"
+            preferred_content = max(content_prefs, key=content_prefs.get) if content_prefs else "psychological_guidance"
+            
+            return {
+                "user_id": user_id,
+                "total_interactions": profile.get("total_interactions", 0),
+                "dominant_emotion": dominant_emotion,
+                "emotion_confidence": emotion_prefs.get(dominant_emotion, 0.5),
+                "emotion_preferences": emotion_prefs,
+                "dominant_need": dominant_need,
+                "need_confidence": need_prefs.get(dominant_need, 0.5),
+                "need_preferences": need_prefs,
+                "preferred_content_type": preferred_content,
+                "content_type_confidence": content_prefs.get(preferred_content, 0.5),
+                "content_preferences": content_prefs,
+                "recent_interactions_count": len(recent_emotions),
+                "last_active": profile.get("last_active"),
+                "long_term_memory": self._calculate_long_term_memory(user_id)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Failed to get preference summary: {e}")
+            return self._get_default_preference_summary(user_id)
+    
+    def _get_default_preference_summary(self, user_id: str) -> Dict[str, Any]:
         return {
             "user_id": user_id,
-            "total_interactions": profile.total_interactions,
-            "dominant_emotion": dominant_emotion[0],
-            "emotion_confidence": dominant_emotion[1],
-            "dominant_need": dominant_need[0],
-            "need_confidence": dominant_need[1],
-            "preferred_content_type": preferred_content_type[0],
-            "content_type_confidence": preferred_content_type[1],
-            "recent_interactions_count": len(recent_emotions),
-            "last_active": profile.updated_at.isoformat() if profile.updated_at else None
+            "total_interactions": 0,
+            "dominant_emotion": "neutral",
+            "emotion_confidence": 0.5,
+            "emotion_preferences": {},
+            "dominant_need": "understanding",
+            "need_confidence": 0.5,
+            "need_preferences": {},
+            "preferred_content_type": "psychological_guidance",
+            "content_type_confidence": 0.5,
+            "content_preferences": {},
+            "recent_interactions_count": 0,
+            "last_active": None,
+            "long_term_memory": {}
         }
     
-    def get_user_latent_vector(self, user_id: str) -> np.ndarray:
-        profile = self.get_or_create_profile(user_id)
-        
-        if profile.latent_factors is None:
-            profile.latent_factors = np.random.randn(self.latent_factors).tolist()
-            self.save_profiles()
-        
-        return np.array(profile.latent_factors)
+    def _calculate_long_term_memory(self, user_id: str) -> Dict[str, Any]:
+        try:
+            all_emotions = self.db.get_emotion_history(user_id, days=365, limit=1000)
+            
+            if not all_emotions:
+                return {}
+            
+            emotion_counts: Dict[str, int] = {}
+            emotion_intensity: Dict[str, float] = {}
+            
+            now = datetime.now()
+            
+            for emotion_record in all_emotions:
+                emotion = emotion_record.get("emotion", "neutral")
+                confidence = emotion_record.get("confidence", 0.5)
+                
+                created_at_str = emotion_record.get("created_at", "")
+                try:
+                    created_at = datetime.fromisoformat(created_at_str.replace('Z', '+00:00'))
+                    days_ago = (now - created_at).days
+                    time_decay = max(0.1, 1.0 - (days_ago / 90.0))
+                except:
+                    time_decay = 0.5
+                
+                if emotion not in emotion_counts:
+                    emotion_counts[emotion] = 0
+                    emotion_intensity[emotion] = 0.0
+                
+                emotion_counts[emotion] += 1
+                emotion_intensity[emotion] += confidence * time_decay
+            
+            total_count = sum(emotion_counts.values())
+            if total_count > 0:
+                for emotion in emotion_intensity:
+                    emotion_intensity[emotion] /= emotion_counts[emotion]
+            
+            return {
+                "emotion_frequency": emotion_counts,
+                "emotion_intensity": emotion_intensity,
+                "total_historical_interactions": total_count,
+                "dominant_historical_emotion": (
+                    max(emotion_intensity, key=emotion_intensity.get) if emotion_intensity else "neutral"
+                )
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Failed to calculate long term memory: {e}")
+            return {}
     
+    @with_exception_handler(default_return=np.array([]))
+    def get_user_latent_vector(self, user_id: str) -> np.ndarray:
+        try:
+            profile = self.get_or_create_profile(user_id)
+            if profile and "latent_factors" in profile:
+                return np.array(profile["latent_factors"])
+            
+            latent_data = self.db.load_latent_factors("user", user_id)
+            if latent_data:
+                factors = latent_data["factors"]
+                return np.array(factors)
+            
+            factors = np.random.randn(self.latent_factors).tolist()
+            self.db.save_latent_factors("user", user_id, factors)
+            return np.array(factors)
+            
+        except Exception as e:
+            self.logger.error(f"Failed to get user latent vector: {e}")
+            return np.random.randn(self.latent_factors)
+    
+    @with_exception_handler(default_return=None)
     def clear_old_history(self, user_id: str, keep_days: int = 30):
-        profile = self.get_or_create_profile(user_id)
-        
-        cutoff_time = datetime.now().timestamp() - (keep_days * 24 * 60 * 60)
-        
-        def is_recent(entry):
+        with self.lock_manager.user_lock(user_id):
             try:
-                ts = datetime.fromisoformat(entry.get("timestamp", "")).timestamp()
-                return ts > cutoff_time
-            except:
-                return True
+                self.db.cleanup_old_data(keep_days)
+                self._invalidate_cache(user_id)
+                
+                self.logger.info(f"Cleared old history for user {user_id}, keeping last {keep_days} days")
+                
+            except Exception as e:
+                self.logger.error(f"Failed to clear old history: {e}")
+    
+    @with_exception_handler(default_return=False)
+    def secure_delete_user(self, user_id: str) -> bool:
+        with self.lock_manager.user_lock(user_id):
+            try:
+                self._invalidate_cache(user_id)
+                return self.db.secure_delete_user(user_id)
+                
+            except Exception as e:
+                self.logger.error(f"Failed to secure delete user: {e}")
+                return False
+    
+    def get_emotion_trend(self, user_id: str, days: int = 30) -> Dict[str, Any]:
+        try:
+            emotions = self.db.get_emotion_history(user_id, days=days, limit=500)
+            
+            if not emotions:
+                return {"trend": "stable", "changes": []}
+            
+            daily_emotions: Dict[str, Dict[str, float]] = {}
+            
+            for emotion_record in emotions:
+                created_at_str = emotion_record.get("created_at", "")
+                try:
+                    date_key = created_at_str[:10]
+                except:
+                    continue
+                
+                emotion = emotion_record.get("emotion", "neutral")
+                confidence = emotion_record.get("confidence", 0.5)
+                
+                if date_key not in daily_emotions:
+                    daily_emotions[date_key] = {}
+                
+                if emotion not in daily_emotions[date_key]:
+                    daily_emotions[date_key][emotion] = 0.0
+                
+                daily_emotions[date_key][emotion] += confidence
+            
+            sorted_dates = sorted(daily_emotions.keys())
+            
+            if len(sorted_dates) < 2:
+                return {"trend": "insufficient_data", "daily_emotions": daily_emotions}
+            
+            first_day = daily_emotions[sorted_dates[0]]
+            last_day = daily_emotions[sorted_dates[-1]]
+            
+            changes = []
+            for emotion in set(list(first_day.keys()) + list(last_day.keys())):
+                first_val = first_day.get(emotion, 0)
+                last_val = last_day.get(emotion, 0)
+                if first_val > 0:
+                    change_pct = (last_val - first_val) / first_val * 100
+                else:
+                    change_pct = 100 if last_val > 0 else 0
+                
+                changes.append({
+                    "emotion": emotion,
+                    "change_percent": round(change_pct, 2),
+                    "start_value": round(first_val, 4),
+                    "end_value": round(last_val, 4)
+                })
+            
+            negative_emotions = ["sadness", "anger", "fear", "anxious", "depressed", "frustrated"]
+            positive_emotions = ["joy", "hopeful", "calm", "neutral"]
+            
+            neg_start = sum(first_day.get(e, 0) for e in negative_emotions)
+            neg_end = sum(last_day.get(e, 0) for e in negative_emotions)
+            pos_start = sum(first_day.get(e, 0) for e in positive_emotions)
+            pos_end = sum(last_day.get(e, 0) for e in positive_emotions)
+            
+            if neg_end < neg_start and pos_end > pos_start:
+                trend = "improving"
+            elif neg_end > neg_start and pos_end < pos_start:
+                trend = "declining"
+            else:
+                trend = "stable"
+            
+            return {
+                "trend": trend,
+                "daily_emotions": daily_emotions,
+                "emotion_changes": changes,
+                "period_days": days,
+                "negative_trend": "decreasing" if neg_end < neg_start else "increasing" if neg_end > neg_start else "stable",
+                "positive_trend": "increasing" if pos_end > pos_start else "decreasing" if pos_end < pos_start else "stable"
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Failed to get emotion trend: {e}")
+            return {"trend": "error", "error": str(e)}
+
+
+class SessionManager:
+    def __init__(self, db_manager: Optional[DatabaseManager] = None):
+        self.config = get_config()
+        self.logger = get_logger(__name__)
         
-        profile.emotion_history = [h for h in profile.emotion_history if is_recent(h)]
-        profile.need_history = [h for h in profile.need_history if is_recent(h)]
-        profile.state_history = [h for h in profile.state_history if is_recent(h)]
-        profile.content_interactions = [h for h in profile.content_interactions if is_recent(h)]
+        self.db = db_manager or DatabaseManager()
+        self.lock_manager = SessionLockManager()
         
-        profile.updated_at = datetime.now()
-        self.save_profiles()
+        self._active_sessions: Dict[str, Dict[str, Any]] = {}
+        self._session_lock = threading.Lock()
+    
+    @with_exception_handler(default_return="")
+    def create_session(self, user_id: str, context_data: Optional[Dict] = None) -> str:
+        import uuid
         
-        self.logger.info(f"Cleared old history for user {user_id}, keeping last {keep_days} days")
+        session_id = str(uuid.uuid4())
+        
+        with self.lock_manager.session_lock(session_id):
+            try:
+                self.db.create_session(session_id, user_id, context_data)
+                
+                with self._session_lock:
+                    self._active_sessions[session_id] = {
+                        "user_id": user_id,
+                        "created_at": datetime.now().isoformat(),
+                        "context_data": context_data or {},
+                        "interaction_count": 0
+                    }
+                
+                self.logger.info(f"Created session {session_id} for user {user_id}")
+                return session_id
+                
+            except Exception as e:
+                self.logger.error(f"Failed to create session: {e}")
+                raise
+    
+    @with_exception_handler(default_return=None)
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._session_lock:
+            if session_id in self._active_sessions:
+                return self._active_sessions[session_id]
+        
+        try:
+            session_row = self.db.get_session(session_id)
+            if session_row:
+                session_data = dict(session_row)
+                return session_data
+        except Exception as e:
+            self.logger.error(f"Failed to get session from database: {e}")
+        
+        return None
+    
+    @with_exception_handler(default_return=None)
+    def update_session_activity(self, session_id: str):
+        with self.lock_manager.session_lock(session_id):
+            try:
+                self.db.update_session_activity(session_id)
+                
+                with self._session_lock:
+                    if session_id in self._active_sessions:
+                        self._active_sessions[session_id]["interaction_count"] += 1
+                    
+            except Exception as e:
+                self.logger.error(f"Failed to update session activity: {e}")
+    
+    @with_exception_handler(default_return=None)
+    def end_session(self, session_id: str):
+        with self.lock_manager.session_lock(session_id):
+            try:
+                self.db.end_session(session_id)
+                
+                with self._session_lock:
+                    if session_id in self._active_sessions:
+                        del self._active_sessions[session_id]
+                
+                self.logger.info(f"Ended session {session_id}")
+                
+            except Exception as e:
+                self.logger.error(f"Failed to end session: {e}")
+    
+    @with_exception_handler(default_return=0)
+    def cleanup_inactive_sessions(self, inactive_hours: int = 24) -> int:
+        try:
+            import time
+            
+            cutoff = time.time() - (inactive_hours * 3600)
+            cleaned_count = 0
+            
+            with self._session_lock:
+                sessions_to_clean = []
+                for session_id, session_data in self._active_sessions.items():
+                    try:
+                        created_at = datetime.fromisoformat(session_data.get("created_at", ""))
+                        if created_at.timestamp() < cutoff:
+                            sessions_to_clean.append(session_id)
+                    except:
+                        continue
+                
+                for session_id in sessions_to_clean:
+                    del self._active_sessions[session_id]
+                    self.db.end_session(session_id)
+                    cleaned_count += 1
+            
+            self.logger.info(f"Cleaned up {cleaned_count} inactive sessions")
+            return cleaned_count
+            
+        except Exception as e:
+            self.logger.error(f"Failed to cleanup inactive sessions: {e}")
+            return 0
+    
+    def get_active_sessions_count(self) -> int:
+        with self._session_lock:
+            return len(self._active_sessions)
